@@ -1,0 +1,8 @@
+.aws-sam/
+bootstrap
+*.csv
+.env
+.env.local
+node_modules/
+.next/
+dist/
