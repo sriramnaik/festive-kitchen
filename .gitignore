@@ -6,3 +6,4 @@ bootstrap
 node_modules/
 .next/
 dist/
+docs/
