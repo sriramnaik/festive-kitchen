@@ -2,22 +2,31 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"festive-kitchen/backend/internal/models"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 )
 
 type Client struct {
 	ddb   *dynamodb.Client
 	table string
 }
+
+var (
+	ErrInvalidOrder = errors.New("invalid order")
+	ErrSlotConflict = errors.New("slot capacity exceeded")
+)
 
 func NewClient(ctx context.Context) (*Client, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
@@ -131,4 +140,117 @@ func (c *Client) EnsureSeeded(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (c *Client) PlaceOrderAtomic(ctx context.Context, req models.PlaceOrderRequest) (*models.Order, error) {
+	if len(req.Items) == 0 || strings.TrimSpace(req.CustomerName) == "" || req.SlotSK == "" {
+		return nil, ErrInvalidOrder
+	}
+
+	recipes, slots, err := c.GetRecipesAndSlots(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	recipeMap := make(map[string]models.Recipe, len(recipes))
+
+	for _, r := range recipes {
+		recipeMap[r.ID] = r
+	}
+
+	var targetSlot *models.Slot
+	for i := range slots {
+		if slots[i].SK == req.SlotSK {
+			targetSlot = &slots[i]
+			break
+		}
+	}
+
+	if targetSlot == nil {
+		return nil, fmt.Errorf("%w : unknown slot %s", ErrInvalidOrder, req.SlotSK)
+	}
+
+	totalUnits := 0
+	ovenMins := 0
+	for _, item := range req.Items {
+		if item.Qty <= 0 {
+			return nil, fmt.Errorf("%w: quantity must be > 0", ErrInvalidOrder)
+		}
+		r, ok := recipeMap[item.RecipeID]
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown recipe %s", ErrInvalidOrder, item.RecipeID)
+		}
+		totalUnits += item.Qty
+		ovenMins += (item.Qty*r.BakeMinutes + r.UnitsPerBatch - 1) / r.UnitsPerBatch
+	}
+
+	maxAllowedBooked := targetSlot.MaxUnits - totalUnits
+	maxAllowedOven := targetSlot.MaxOvenMinutes - ovenMins
+	if maxAllowedBooked < 0 || maxAllowedOven < 0 {
+		remaining := max(0, targetSlot.MaxUnits-targetSlot.BookedUnits)
+		return nil, fmt.Errorf("%w: only %d units remaining", ErrSlotConflict, remaining)
+	}
+
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return nil, err
+	}
+	orderID := fmt.Sprintf("ord_%x", buf)
+
+	order := models.Order{
+		PK:            "KITCHEN#k1",
+		SK:            "ORDER#" + orderID,
+		OrderID:       orderID,
+		CustomerName:  strings.TrimSpace(req.CustomerName),
+		CustomerEmail: strings.TrimSpace(req.CustomerEmail),
+		SlotSK:        req.SlotSK,
+		Items:         req.Items,
+		TotalUnits:    totalUnits,
+		Status:        "CONFIRMED",
+		CreatedAt:     time.Now().Unix(),
+	}
+
+	orderAV, err := attributevalue.MarshalMap(order)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = c.ddb.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{
+				Update: &types.Update{
+					TableName: aws.String(c.table),
+					Key: map[string]types.AttributeValue{
+						"PK": &types.AttributeValueMemberS{Value: "KITCHEN#k1"},
+						"SK": &types.AttributeValueMemberS{Value: req.SlotSK},
+					},
+					UpdateExpression:    aws.String("SET booked_units = booked_units + :u, used_oven_minutes = used_oven_minutes + :m, version = version + :one"),
+					ConditionExpression: aws.String("attribute_exists(SK) AND booked_units <= :maxBooked AND used_oven_minutes <= :maxOven"),
+					ExpressionAttributeValues: map[string]types.AttributeValue{
+						":u":         &types.AttributeValueMemberN{Value: strconv.Itoa(totalUnits)},
+						":m":         &types.AttributeValueMemberN{Value: strconv.Itoa(ovenMins)},
+						":one":       &types.AttributeValueMemberN{Value: "1"},
+						":maxBooked": &types.AttributeValueMemberN{Value: strconv.Itoa(maxAllowedBooked)},
+						":maxOven":   &types.AttributeValueMemberN{Value: strconv.Itoa(maxAllowedOven)},
+					},
+				},
+			},
+			{
+				Put: &types.Put{
+					TableName:           aws.String(c.table),
+					Item:                orderAV,
+					ConditionExpression: aws.String("attribute_not_exists(SK)"),
+				},
+			},
+		},
+	})
+	if err != nil {
+		var txErr *types.TransactionCanceledException
+		if errors.As(err, &txErr) {
+			return nil, ErrSlotConflict
+		}
+		return nil, err
+	}
+
+	return &order, nil
 }

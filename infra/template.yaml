@@ -15,7 +15,7 @@ Globals:
   Api:
     Cors:
       AllowMethods: "'GET,POST,DELETE,OPTIONS'"
-      AllowHeaders: "'Content-Type,Authorization'"
+      AllowHeaders: "'Content-Type,Authorization,X-Baker-Key'"
       AllowOrigin: "'*'"
 
 Resources:
@@ -51,6 +51,23 @@ Resources:
           Properties:
             Path: /slots
             Method: get
+
+  PlaceOrderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      CodeUri: ../backend
+      Handler: bootstrap
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FestiveKitchenTable
+      Events:
+        PlaceOrderApi:
+          Type: Api
+          Properties:
+            Path: /orders
+            Method: post
 
 Outputs:
   ApiURL:
